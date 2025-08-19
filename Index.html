@@ -1,0 +1,289 @@
+<!-- /public/index.html -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Fallout-Style Hacking (Canvas + Encrypted Payload)</title>
+  <style>
+    :root{ --bg:#0b0f0a; --fg:#7CFF6B; --muted:#3aa74e; --warn:#ffdd57; --bad:#ff7a7a; }
+    html,body{ margin:0; height:100%; background:radial-gradient(140% 140% at 50% 50%, #0e140f 0%, #091009 60%, #060a06 100%), var(--bg); color:var(--fg); font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    .wrap{ position:relative; height:100%; display:grid; place-items:center; overflow:hidden; }
+    canvas{ width:min(1400px,96vw); height:calc(min(1400px,96vw)*0.68); image-rendering:pixelated; border:1px solid #124d1d; box-shadow:0 0 40px #0d2, inset 0 0 60px rgba(0,255,128,0.06); background:transparent; touch-action:none; }
+    .fx::before,.fx::after{ content:""; position:absolute; inset:0; pointer-events:none; }
+    .fx::before{ background:repeating-linear-gradient(to bottom, rgba(0,0,0,0) 0, rgba(0,0,0,0) 2px, rgba(0,0,0,0.08) 3px, rgba(0,0,0,0.08) 4px); mix-blend-mode:multiply; }
+    .fx::after{ background:radial-gradient(120% 90% at 50% 50%, rgba(0,0,0,0) 50%, rgba(0,0,0,0.2) 85%, rgba(0,0,0,0.45) 100%); }
+    .footer{ position:absolute; bottom:8px; left:50%; transform:translateX(-50%); font-size:12px; color:#58b46a; opacity:.85; user-select:none; text-align:center; white-space:pre-wrap; }
+    .sr-only{ position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+    .error{ position:fixed; inset:auto 8px 8px 8px; background:#1a1a1a; color:#fff; font-family:monospace; padding:10px 12px; border-left:4px solid #ff7a7a; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.35); z-index:9999; display:none; }
+    .vault{ position:absolute; inset:6% 3% auto 3%; background:rgba(6,16,8,.96); border:1px solid #124d1d; box-shadow:0 0 40px #0d2; padding:16px; display:none; color:var(--fg); overflow:auto; }
+    .vault h3{ margin:0 0 8px 0; }
+    .vault .files a{ color:var(--fg); display:inline-block; margin:4px 8px 4px 0; text-decoration:underline; }
+    .vault .close{ position:absolute; top:8px; right:12px; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <div class="wrap fx">
+    <canvas id="term" aria-label="Fallout style hacking game with encrypted payload"></canvas>
+    <div id="live" class="sr-only" aria-live="polite"></div>
+    <div class="footer" id="footer">Controls on the right · Use D‑pad + S · Grid is D‑pad only</div>
+  </div>
+  <div id="vault" class="vault">
+    <div class="close" id="vaultClose">[ CLOSE ]</div>
+    <h3>Decrypted Content</h3>
+    <div id="vaultBody"></div>
+  </div>
+  <pre id="err" class="error"></pre>
+
+  <script>
+  (function(){
+    'use strict';
+    // ===== Error overlay (why: quick debug on mobile)
+    const errBox = document.getElementById('err');
+    function showError(msg){ try{ errBox.textContent = String(msg || 'Unknown error'); errBox.style.display = 'block'; }catch(_){} }
+    window.addEventListener('error', (e)=>{ showError(e.message || e.error || 'Script error'); });
+    window.addEventListener('unhandledrejection', (e)=>{ showError((e && e.reason && (e.reason.message || e.reason)) || 'Unhandled promise rejection'); });
+
+    // ===== DOM refs
+    const canvas = document.getElementById('term');
+    const live = document.getElementById('live');
+    const footer = document.getElementById('footer');
+    const vault = document.getElementById('vault');
+    const vaultBody = document.getElementById('vaultBody');
+    const vaultClose = document.getElementById('vaultClose');
+
+    // ===== Canvas ctx (robust init)
+    let ctx=null; try{ ctx = canvas.getContext('2d', { alpha:false }); }catch(_){}
+    if(!ctx) try{ ctx = canvas.getContext('2d'); }catch(_){}
+    if(!ctx){ showError('2D canvas context unavailable.'); return; }
+
+    // ===== Config / theme
+    const DPR = Math.max(1, Math.min(2.5, (window.devicePixelRatio || 1)));
+    const CSS = getComputedStyle(document.documentElement);
+    const COLORS = { fg:CSS.getPropertyValue('--fg').trim(), muted:CSS.getPropertyValue('--muted').trim(), warn:CSS.getPropertyValue('--warn').trim(), bad:CSS.getPropertyValue('--bad').trim() };
+    let BRAND_HW = 'West Technology';
+
+    const DIFFICULTIES = [
+      { id:'EASY',   wordLen:4, candidates:10, attempts:5 },
+      { id:'NORMAL', wordLen:5, candidates:12, attempts:4 },
+      { id:'HARD',   wordLen:7, candidates:16, attempts:4 },
+    ];
+    let currentDiffIdx = 1;
+
+    // ===== Encrypted payloads (PASSWORD_WORD -> base64 JSON)
+    const PAYLOADS = {
+      // Example: "ANGLE": "<ciphertext>"
+    };
+    let contentMode = Object.keys(PAYLOADS).length > 0;
+
+    // ===== Word bank & helpers
+    const WORD_BANK = [
+      "ABLE","BYTE","CODE","DATA","ECHO","FACT","GAIN","HASH","ICON","JAZZ","KEYS","LAMB","MESH","NODE","OPUS","PORT","QUIT","RUST","SALT","TASK","UNIT","VAST","WARP","XRAY","YARN","ZEAL","BOND","CORE","DIAL","ENIG","FIRM","GATE","HARD","INIT","JOIN","KIND","LURE","MOLD","NEON","ORBS","PACK","QUES","RACE","SEED","TEST","USER","VOID","WAVE",
+      "ABOUT","ADAPT","ALERT","ANGLE","ARRAY","AUDIO","BASIC","CACHE","CHAOS","CLOUD","COUNT","CREST","DEBUG","DELTA","DRIFT","EPOCH","FAITH","FIBER","FRAME","GHOST","GRAPH","GUESS","INPUT","LASER","LEVEL","LOGIC","LOOPS","MAGIC","MAPLE","METAL","MOTOR","NODES","NORTH","OCTET","PANEL","PINES","PIXEL","QUERY","QUICK","RADIO","RANGE","ROBOT","ROUTE","SCRAP","SCOPE","SHIFT","SHOCK","SIGMA","SOLAR","SOUND","STACK","STATE","STEAM","STORM","STRING","SYNCH","TOKEN","TRACE","TRACK","TRIAL","TRUST","UNION","VALUE","VECTOR","VIRUS","VOICE","WAGON","WATER","WORLD","WORMS","WRITE",
+      "ABSORB","ACROSS","ACTION","ADVICE","ALCHEM","ALERTS","ALIBIS","ALLOYX","ATLANT","BACKUP","BINARY","BUFFER","CASTLE","CENTER","CHARGE","CLIENT","CONFIG","COPPER","CREATE","CYBORG","DINNER","DOMAIN","DOUBLE","DRAGON","ENABLE","ENERGY","ENGINE","EXOTIC","FUSION","GALAXY","GADGET","GLOBAL","GRAPHY","HACKER","HEXING","HUMANS","IMPORT","INSIDE","INTERN","JAGUAR","JUPITER","KERNEL","LANGUA","LAUNCH","LEGACY","MAGNET","MATRIX","MEMORY","METALS","MOBILE","MODULE","OUTPUT","PACKET","PARSED","PLAYER","POWERS","PROTON","PUZZLE","PYTHON","QUANTA","RANDOM","REACTS","REBOOT","REMOTE","ROCKET","ROUTER","SCRIPT","SECRET","SERVER","SHADER","SIGNAL","SMOOTH","STATIC","STREAM","STRUCT","SYSTEM","TARGET","TENSOR","TETHER","THREAD","TURING","VECTOR","VISION","VOLTAG","WEAPON","WINDOW","WIZARD","ZEALOT",
+      "ABSTRACT","ANALOGY","ARRAYED","BETAKEY","BUFFERS","CAPTURE","CHANNEL","COMPILE","CONSOLE","CONTEXT","CONTROL","COUNTER","CRYSTAL","CURRENT","DEBUGGER","DECIMAL","DECRYPT","DISPLAY","ELEMENT","ENCRYPT","EXAMPLE","FACTORY","FEATURE","FUTURES","GENERAL","GENERIC","HANDLER","HARDWARE","HEROICS","IMAGINE","INTEGER","KERNELS","LIBRARY","LISTING","LOGGING","MATRIXS","MEMOIZE","NETWORK","NUMERIC","PACKAGE","PACKETS","PARSING","PATTERN","POINTER","PRELOAD","PROCESS","PROFILE","PROMISE","PROVIDE","QUANTUM","QUASARS","REACTOR","REDUCER","REGEXPS","RENDERER","REWRITE","ROUTING","RUNNING","SCANNER","SCRATCH","SCRIPTY","SECURED","SERVICE","SHADERS","SIGNALS","SOCKETS","STACKED","STORAGE","STREAMS","STRUCTS","SUBTASK","SUPPORT","SYSTEMS","TEXTURE","THREADS","THROUGH","TUNNELD","UTILITY","VERSION","VIRTUAL","VOLTAGE","WEBCAMS","WIDGETS","WRAPPER"
+    ];
+    function mulberry32(a){ return function(){ a|=0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ (a>>>15), 1 | a); t = (t + Math.imul(t ^ (t>>>7), 61 | t)) ^ t; return ((t ^ (t>>>14)) >>> 0) / 4294967296; }; }
+    function strHash32(s){ let h=0; for(let i=0;i<s.length;i++){ h = (Math.imul(31,h) + s.charCodeAt(i)) | 0; } return h || 0x9E3779B9; }
+    let rng=Math.random, seed=null; function setSeed(s){ seed=s; rng=mulberry32(strHash32(String(s))); updateFooter(); }
+    const rnd=(n)=>Math.floor(rng()*n); const choice=(a)=>a[rnd(a.length)]; const shuffle=(a)=>{ for(let i=a.length-1;i>0;i--){ const j=rnd(i+1); [a[i],a[j]]=[a[j],a[i]];} return a; };
+    const uniq=(a)=>Array.from(new Set(a)); const filterWordsByLen=(len)=>WORD_BANK.filter(w=>w.length===len);
+    const likeness=(a,b)=>{ let k=0; for(let i=0;i<Math.min(a.length,b.length);i++) if(a[i]===b[i]) k++; return k; };
+
+    const JUNK_CHARS = "!@#$%^&*()-_=+[]{};:,./<>?\\|`~";
+    const BRACKETS = ["()","[]","{}","<>","\"\""]; // includes quotes pair
+    const randJunk=(n)=>{ let s=""; for(let i=0;i<n;i++) s+=JUNK_CHARS[rnd(JUNK_CHARS.length)]; return s; };
+
+    function pickWordSet(len,n){ const pool=filterWordsByLen(len); if(pool.length===0) return []; const out=[]; const seen=new Set(); while(out.length<n && seen.size<pool.length){ const w=pool[rnd(pool.length)]; if(!seen.has(w)){ seen.add(w); out.push(w);} } if(out.length<n) out.push(...pool.slice(0, n-out.length)); return out; }
+
+    // ===== Crypto (AES-GCM + PBKDF2)
+    const te = new TextEncoder(), td = new TextDecoder();
+    const b64e = (bytes)=> btoa(String.fromCharCode(...new Uint8Array(bytes)));
+    const b64d = (b64)=> Uint8Array.from(atob(b64), c=>c.charCodeAt(0));
+    async function deriveKey(pass, salt, iter=200000){
+      const keyMat = await crypto.subtle.importKey('raw', te.encode(pass), {name:'PBKDF2'}, false, ['deriveKey']);
+      return crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:iter, hash:'SHA-256'}, keyMat, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+    }
+    async function encryptToB64(plainText, pass){
+      const salt=crypto.getRandomValues(new Uint8Array(16));
+      const iv=crypto.getRandomValues(new Uint8Array(12));
+      const key=await deriveKey(pass, salt);
+      const ct=await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, te.encode(plainText));
+      const obj={v:1,alg:'AES-GCM',kdf:'PBKDF2',iter:200000,salt:b64e(salt),iv:b64e(iv),data:b64e(new Uint8Array(ct))};
+      return btoa(JSON.stringify(obj));
+    }
+    async function decryptFromB64(b64, pass){
+      const json=JSON.parse(atob(b64));
+      const salt=b64d(json.salt), iv=b64d(json.iv), data=b64d(json.data);
+      const key=await deriveKey(pass, salt, json.iter||200000);
+      const pt=await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, data);
+      return td.decode(pt);
+    }
+
+    // ===== State
+    const state = {
+      words:[], secret:"", attemptsLeft:4, attemptMax:4,
+      wordRects:[], specials:[],
+      cursor:{ block:'L', row:0, col:0 },
+      log:[], message:"",
+      lastTapTs:0, layout:null,
+      header1:'Password Required', header2:'Attempts Remaining:'
+    };
+    const storage={ get(k,d){ try{const v=localStorage.getItem(k); return v===null?d:v;}catch(_){return d;}}, set(k,v){ try{localStorage.setItem(k,v);}catch(_){}} };
+    (function(){ const s=storage.get('cc.diffIdx', null); const n=s!==null?parseInt(s,10):1; if(!isNaN(n)) currentDiffIdx=Math.max(0,Math.min(n,DIFFICULTIES.length-1)); })();
+
+    function pushLog(){ for(const s of arguments){ state.log.push(String(s)); } if(state.log.length>80) state.log.splice(0, state.log.length-80); }
+    function setMessage(msg){ state.message=msg; live.textContent=msg; }
+    function fitCanvas(){ const cssW=canvas.clientWidth||1100, cssH=canvas.clientHeight||700; canvas.width=Math.max(1, Math.floor(cssW*DPR)); canvas.height=Math.max(1, Math.floor(cssH*DPR)); ctx.setTransform(DPR,0,0,DPR,0,0); ctx.imageSmoothingEnabled=false; ctx.textBaseline='top'; }
+
+    // ===== Layout & dump
+    function buildDumpLayout(words, opts){
+      const addressWidthChars=6; const colsPerBlock=(opts&&opts.colsPerBlock)||12; const rows=(opts&&opts.rows)||16; const gutterChars=(opts&&opts.gutterChars)||8;
+      const fontSize=Math.max(12, Math.floor((canvas.clientWidth||1100)/64)); ctx.font=`${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+      const charW=ctx.measureText("M").width||8; const lineH=Math.floor(fontSize*1.35); const margin=28;
+      const blockWidthChars=addressWidthChars+1+colsPerBlock; const totalCharsWide=blockWidthChars*2+gutterChars; const contentW=totalCharsWide*charW; const contentH=rows*lineH;
+      const x0=Math.max(margin,((canvas.clientWidth||1100)-contentW)/2 - charW*10); const y0=Math.max(margin*1.2,((canvas.clientHeight||700)-contentH)/2);
+
+      // Right side panel
+      const sideGutter = charW*4; const sideX = x0 + contentW + sideGutter; const sideW = Math.min(charW*26, (canvas.clientWidth||1100) - sideX - margin); const side = { x:sideX, y:y0, w:sideW, h:contentH };
+
+      const cellMapL = Array.from({length:rows},()=>Array.from({length:colsPerBlock},()=>({kind:'junk',idx:-1})));
+      const cellMapR = Array.from({length:rows},()=>Array.from({length:colsPerBlock},()=>({kind:'junk',idx:-1})));
+
+      const wordRects=[]; const specials=[]; const occL=Array.from({length:rows},()=>Array(colsPerBlock).fill(false)); const occR=Array.from({length:rows},()=>Array(colsPerBlock).fill(false));
+
+      for(const w of shuffle(words.slice())){
+        const block=rng()<0.5?'L':'R'; const occ=block==='L'?occL:occR; const cmap=block==='L'?cellMapL:cellMapR;
+        let placed=false, guard=300; while(!placed && guard--){ const r=rnd(rows); const maxStart=colsPerBlock-w.length; if(maxStart<0) break; const c=rnd(maxStart+1); let free=true; for(let i=0;i<w.length;i++) if(occ[r][c+i]){ free=false; break; } if(!free) continue; for(let i=0;i<w.length;i++){ occ[r][c+i]=true; cmap[r][c+i]={kind:'word', idx:wordRects.length}; } const blockOffsetChars= block==='L'?0:(blockWidthChars+gutterChars); const xChars=blockOffsetChars + addressWidthChars + 1 + c; const px=x0 + xChars*charW, py=y0 + r*lineH, pw=w.length*charW, ph=lineH; wordRects.push({ word:w, block, row:r, col:c, x:px, y:py, w:pw, h:ph, disabled:false }); placed=true; }
+      }
+
+      const effects=['RESET','DUD']; const specialsCount=Math.min(10, Math.max(4, Math.floor(words.length/2)));
+      for(let i=0;i<specialsCount;i++){
+        const effect=effects[i%effects.length]; const pair=choice(BRACKETS); const innerLen=rnd(4); const text=pair[0]+randJunk(innerLen)+pair[1]; const len=text.length; const block=rng()<0.5?'L':'R'; const occ=block==='L'?occL:occR; const cmap=block==='L'?cellMapL:cellMapR; let placed=false,guard=300; while(!placed && guard--){ const r=rnd(rows); const maxStart=colsPerBlock-len; if(maxStart<0) break; const c=rnd(maxStart+1); let free=true; for(let k=0;k<len;k++) if(occ[r][c+k]){ free=false; break; } if(!free) continue; for(let k=0;k<len;k++){ occ[r][c+k]=true; cmap[r][c+k]={kind:'special', idx:specials.length}; } const blockOffsetChars= block==='L'?0:(blockWidthChars+gutterChars); const xChars=blockOffsetChars + addressWidthChars + 1 + c; const px=x0 + xChars*charW, py=y0 + r*lineH, pw=len*charW, ph=lineH; specials.push({ text, type:effect, used:false, block, row:r, col:c, x:px, y:py, w:pw, h:ph, len }); placed=true; }
+      }
+
+      const baseAddr=0x5F00; const lines=[]; for(let r=0;r<rows;r++){ const addrL=(baseAddr + r*0x10).toString(16).toUpperCase().padStart(4,'0'); const addrR=(baseAddr + (rows*0x10) + r*0x10).toString(16).toUpperCase().padStart(4,'0'); const left=Array.from({length:colsPerBlock},()=>JUNK_CHARS[rnd(JUNK_CHARS.length)]); const right=Array.from({length:colsPerBlock},()=>JUNK_CHARS[rnd(JUNK_CHARS.length)]); for(const w of wordRects){ if(w.row!==r) continue; const arr=(w.block==='L')?left:right; for(let i=0;i<w.word.length;i++) arr[w.col+i]=w.word[i]; } for(const sp of specials){ if(sp.row!==r) continue; const arr=(sp.block==='L')?left:right; for(let i=0;i<sp.len;i++) arr[sp.col+i]=sp.text[i]; } lines.push({ addrL:`0x${addrL}`, addrR:`0x${addrR}`, left:left.join(''), right:right.join('') }); }
+
+      // Right controls
+      const dpSize=Math.max(28, Math.min(56, Math.floor(lineH*1.1))); const dpGap=Math.floor(dpSize*0.25);
+      const dpadBaseX = side.x + Math.floor((side.w - (dpSize*3 + dpGap*2) - dpSize - dpGap)/2);
+      const dpadBaseY = side.y + side.h - (dpSize*3 + dpGap*2);
+      const dpad = {
+        up:   {label:'\u2191', x: dpadBaseX + (dpSize+dpGap),           y: dpadBaseY,                          w:dpSize, h:dpSize},
+        left: {label:'\u2190', x: dpadBaseX,                           y: dpadBaseY + (dpSize+dpGap),         w:dpSize, h:dpSize},
+        right:{label:'\u2192', x: dpadBaseX + (dpSize+dpGap)*2,        y: dpadBaseY + (dpSize+dpGap),         w:dpSize, h:dpSize},
+        down: {label:'\u2193', x: dpadBaseX + (dpSize+dpGap),           y: dpadBaseY + (dpSize+dpGap)*2,       w:dpSize, h:dpSize},
+      };
+      const selectW=dpSize; let selectX=dpadBaseX + (dpSize+dpGap)*3 + dpGap; const selectY=dpadBaseY + (dpSize+dpGap); if (selectX + selectW > side.x + side.w) selectX = side.x + side.w - selectW; dpad.select = {label:'S', x:selectX, y:selectY, w:selectW, h:dpSize};
+
+      const btnH=lineH*1.1; const btnW=side.w-16; const btnX=side.x+8; const btnModeY=dpadBaseY - btnH - 8; const btnDiffY=btnModeY - btnH - 8; const btnNewY=btnDiffY - btnH - 8;
+      const buttons = { newGame:{label:'NEW GAME', x:btnX, y:btnNewY, w:btnW, h:btnH}, diff:{label:`DIFFICULTY: ${DIFFICULTIES[currentDiffIdx].id}`, x:btnX, y:btnDiffY, w:btnW, h:btnH}, mode:{label:`MODE: ${contentMode? 'CONTENT':'RANDOM'}`, x:btnX, y:btnModeY, w:btnW, h:btnH} };
+
+      const log = { x:side.x+4, y:side.y, w:side.w-8, h:btnNewY - side.y - 8, linesMax: Math.max(6, Math.floor((btnNewY - side.y - 8)/lineH)) };
+
+      return { addressWidthChars, colsPerBlock, rows, gutterChars, blockWidthChars, totalCharsWide, contentW, contentH, x0, y0, lineH, charW, fontSize, lines, wordRects, specials, buttons, dpad, cellMapL, cellMapR, side, log };
+    }
+
+    function charXY(L, block, row, col){ const offsetChars=(block==='L')?0:(L.blockWidthChars + L.gutterChars); const dataStart=L.addressWidthChars + 1; const x=L.x0 + (offsetChars + dataStart + col) * L.charW; const y=L.y0 + row * L.lineH; return {x,y}; }
+
+    // ===== Game control
+    function initGame(newSeed=null, forcedSecret=null){
+      fitCanvas(); if(newSeed!==null) setSeed(newSeed);
+      const diff=DIFFICULTIES[currentDiffIdx];
+      let secret=""; let words=[]; let wordLen=diff.wordLen; let candidates=Math.max(6, diff.candidates);
+      if(forcedSecret){ secret=forcedSecret; wordLen=forcedSecret.length; candidates=Math.max(candidates, 8); }
+      else if(contentMode){ const keys=Object.keys(PAYLOADS); const pick=choice(keys); secret=pick; wordLen=pick.length; }
+      if(secret){ const pool=filterWordsByLen(wordLen).filter(w=>w!==secret); words=uniq([secret, ...shuffle(pool).slice(0,candidates-1)]); }
+      else { const pool=pickWordSet(wordLen, candidates*2); words=uniq(pool).slice(0,candidates); secret=choice(words); }
+      state.words=words; state.secret=secret; state.attemptsLeft=diff.attempts; state.attemptMax=diff.attempts; state.log.length=0; setMessage('');
+      state.layout=buildDumpLayout(words,{ colsPerBlock:12, rows:16, gutterChars:8 }); state.wordRects=state.layout.wordRects; state.specials=state.layout.specials; state.cursor={ block:'L', row:0, col:0 };
+      pushLog('> PASSWORD ENTRY'); draw();
+    }
+
+    function disableWord(wr){ if(wr.disabled) return; const L=state.layout; const line=L.lines[wr.row]; const len=wr.word.length; const dots='.'.repeat(len); if(wr.block==='L') line.left = line.left.slice(0,wr.col)+dots+line.left.slice(wr.col+len); else line.right = line.right.slice(0,wr.col)+dots+line.right.slice(wr.col+len); wr.disabled=true; const cmap=(wr.block==='L')?L.cellMapL:L.cellMapR; for(let i=0;i<len;i++) cmap[wr.row][wr.col+i]={kind:'disabled', idx:-1}; }
+    function consumeSpecial(sp){ if(sp.used) return; const L=state.layout; const line=L.lines[sp.row]; const dots='.'.repeat(sp.len); if(sp.block==='L') line.left=line.left.slice(0,sp.col)+dots+line.left.slice(sp.col+sp.len); else line.right=line.right.slice(0,sp.col)+dots+line.right.slice(sp.col+sp.len); const cmap=(sp.block==='L')?L.cellMapL:L.cellMapR; for(let i=0;i<sp.len;i++) cmap[sp.row][sp.col+i]={kind:'disabled', idx:-1}; sp.used=true; }
+    function removeRandomDud(){ const candidates=state.wordRects.filter(w=>!w.disabled && w.word!==state.secret); if(!candidates.length) return; const chosen=choice(candidates); disableWord(chosen); pushLog('> Dud removed'); }
+
+    async function tryDecryptAndShow(){ const b64 = PAYLOADS[state.secret]; if(!b64){ pushLog('> No content for this password.'); draw(); return; } try{ const plain = await decryptFromB64(b64, state.secret); openVault(plain); }catch(e){ pushLog('> Decrypt failed'); showError(e.message||e); } draw(); }
+
+    function handleGuessRect(wr){ if(state.attemptsLeft<=0 || wr.disabled) return; pushLog('>'+wr.word); if(wr.word===state.secret){ pushLog('> Exact match!'); setMessage(`ACCESS GRANTED — ${wr.word}`); state.attemptsLeft=0; tryDecryptAndShow(); } else { state.attemptsLeft--; const like=likeness(wr.word,state.secret); pushLog('> Entry denied.'); pushLog(`> Likeness=${like}`); disableWord(wr); if(state.attemptsLeft===0){ pushLog('> Locked out.'); setMessage(`LOCKED OUT — SECRET WAS ${state.secret}`); } } draw(); }
+    function applySpecial(sp){ if(state.attemptsLeft<=0 || sp.used) return; if(sp.type==='RESET'){ state.attemptsLeft=state.attemptMax; pushLog('> Tries reset'); } else if(sp.type==='DUD'){ removeRandomDud(); } consumeSpecial(sp); draw(); }
+
+    // ===== Cursor (D‑pad only)
+    function moveCursor(dir){ const L=state.layout; const cols=L.colsPerBlock; let {block,row,col}=state.cursor; if(dir==='left'){ if(col>0) col--; else { if(block==='R'){ block='L'; col=cols-1; } else { if(row>0){ block='R'; row--; col=cols-1; } } } } else if(dir==='right'){ if(col<cols-1) col++; else { if(block==='L'){ block='R'; col=0; } else { if(row<L.rows-1){ block='L'; row++; col=0; } } } } else if(dir==='up'){ if(row>0) row--; } else if(dir==='down'){ if(row<L.rows-1) row++; } state.cursor={block,row,col}; draw(); }
+    function actOnCursor(){ const L=state.layout; const cmap=(state.cursor.block==='L')?L.cellMapL:L.cellMapR; const meta=cmap[state.cursor.row][state.cursor.col]; if(!meta) return; if(meta.kind==='word'){ handleGuessRect(state.wordRects[meta.idx]); } else if(meta.kind==='special'){ applySpecial(state.specials[meta.idx]); } }
+
+    // ===== Render
+    function draw(){ const L=state.layout; if(!L) return; ctx.fillStyle='#071307'; ctx.fillRect(0,0,(canvas.clientWidth||1100),(canvas.clientHeight||700)); ctx.font=`${L.fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+      const hudTop=L.y0 - L.lineH*1.6; ctx.fillStyle=COLORS.muted; ctx.fillText(`ROBCO Industries Unified OS — Hardware by ${BRAND_HW}`, L.x0, hudTop - L.lineH*0.9);
+      ctx.fillStyle=COLORS.fg; ctx.fillText('Password Required', L.x0, hudTop);
+      ctx.fillStyle=COLORS.fg; ctx.fillText('Attempts Remaining:', L.x0, hudTop + L.lineH*1.0); const bars='■ '.repeat(Math.max(0,state.attemptsLeft)).trim(); ctx.fillStyle=COLORS.muted; ctx.fillText(bars || '0', L.x0 + ctx.measureText('Attempts Remaining: ').width + 8, hudTop + L.lineH*1.0);
+      for(let r=0;r<L.rows;r++){ const line=L.lines[r]; const y=L.y0 + r*L.lineH; drawBlock(L.x0, y, line.addrL, line.left, L); const xRight=L.x0 + (L.blockWidthChars + L.gutterChars) * L.charW; drawBlock(xRight, y, line.addrR, line.right, L); }
+      const cmap=(state.cursor.block==='L')?L.cellMapL:L.cellMapR; const meta=cmap[state.cursor.row][state.cursor.col]; if(meta && meta.kind==='word'){ const wr=state.wordRects[meta.idx]; ctx.save(); ctx.globalAlpha=0.18; ctx.fillStyle=COLORS.warn; ctx.fillRect(wr.x,wr.y,wr.w,wr.h); ctx.restore(); }
+      const cxy=charXY(L, state.cursor.block, state.cursor.row, state.cursor.col); ctx.save(); ctx.strokeStyle=COLORS.warn; ctx.lineWidth=1.5; ctx.strokeRect(cxy.x-2, cxy.y-2, L.charW+4, L.lineH+4); ctx.restore();
+      ctx.save(); ctx.globalAlpha=0.15; ctx.fillStyle=COLORS.fg; ctx.fillRect(L.side.x- L.charW*1.5, L.side.y, 1, L.side.h); ctx.restore();
+      drawLog(L); drawButton(L.buttons.newGame, L); drawButton(L.buttons.diff, L); drawButton(L.buttons.mode, L);
+      drawButton(L.dpad.up, L); drawButton(L.dpad.left, L); drawButton(L.dpad.right, L); drawButton(L.dpad.down, L); drawButton(L.dpad.select, L);
+    }
+
+    function drawLog(L){ ctx.save(); ctx.fillStyle=COLORS.fg; const max= Math.min(L.log.linesMax, state.log.length); const start = Math.max(0, state.log.length - max); for(let i=0;i<max;i++){ ctx.fillText(state.log[start+i], L.log.x, L.log.y + i*L.lineH); } if(state.message){ ctx.fillStyle=COLORS.warn; ctx.fillText(state.message, L.log.x, L.log.y + (max+1)*L.lineH); } ctx.restore(); }
+    function drawBlock(xStart,y,addr,data,L){ ctx.fillStyle=COLORS.muted; ctx.fillText(addr,xStart,y); ctx.fillStyle=COLORS.fg; const xCells=xStart + (L.addressWidthChars+1)*L.charW; ctx.fillText(data, xCells, y); }
+    function drawButton(btn,L){ ctx.save(); ctx.lineWidth=2; ctx.strokeStyle=COLORS.muted; ctx.strokeRect(btn.x,btn.y,btn.w,btn.h); ctx.globalAlpha=0.08; ctx.fillStyle=COLORS.fg; ctx.fillRect(btn.x,btn.y,btn.w,btn.h); ctx.globalAlpha=0.9; ctx.fillStyle=COLORS.fg; const tw=ctx.measureText(btn.label).width; ctx.fillText(btn.label, btn.x+(btn.w-tw)/2, btn.y+(L.lineH-L.fontSize)/2); ctx.restore(); }
+
+    // ===== Vault overlay
+    function openVault(plain){
+      try{
+        const obj = JSON.parse(plain);
+        if(obj && obj.type==='vault' && Array.isArray(obj.files)){
+          const frag = document.createDocumentFragment();
+          const p = document.createElement('div'); p.textContent = 'Files:'; frag.appendChild(p);
+          const filesDiv = document.createElement('div'); filesDiv.className='files';
+          for(const f of obj.files){ const a=document.createElement('a'); a.href='#'; a.textContent=f.name; a.onclick=(ev)=>{ ev.preventDefault(); downloadFile(f.name, f.data, f.mime||'application/octet-stream'); }; filesDiv.appendChild(a); }
+          frag.appendChild(filesDiv);
+          vaultBody.innerHTML=''; vaultBody.appendChild(frag);
+        } else { vaultBody.textContent = plain; }
+      }catch(_){ vaultBody.textContent = plain; }
+      vault.style.display='block';
+    }
+    function downloadFile(name, base64, mime){ const bytes=b64d(base64); const blob=new Blob([bytes], {type:mime}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 1500); }
+    vaultClose.addEventListener('click', ()=>{ vault.style.display='none'; });
+
+    // ===== Events (controls only)
+    function eventPos(e){ const rect=canvas.getBoundingClientRect(); const hasClient=(e && typeof e.clientX==='number'); const t=(!hasClient && e && e.touches && e.touches[0])?e.touches[0]:null; const cx=hasClient?e.clientX:(t?t.clientX:0); const cy=hasClient?e.clientY:(t?t.clientY:0); return {x: cx-rect.left, y: cy-rect.top}; }
+    function hitBtn(px,py,btn){ return px>=btn.x && px<=btn.x+btn.w && py>=btn.y && py<=btn.y+btn.h; }
+
+    function onPointerDown(e){ try{ const now=(performance&&performance.now)?performance.now():Date.now(); if(now-state.lastTapTs<80) return; state.lastTapTs=now; if(e && e.preventDefault) e.preventDefault(); const p=eventPos(e); const B=state.layout.buttons; const D=state.layout.dpad; if(hitBtn(p.x,p.y,D.up))   { moveCursor('up'); return; } if(hitBtn(p.x,p.y,D.down)) { moveCursor('down'); return; } if(hitBtn(p.x,p.y,D.left)) { moveCursor('left'); return; } if(hitBtn(p.x,p.y,D.right)){ moveCursor('right'); return; } if(hitBtn(p.x,p.y,D.select)){ actOnCursor(); return; } if(hitBtn(p.x,p.y,B.newGame)){ initGame(Date.now()); return; } if(hitBtn(p.x,p.y,B.diff))  { currentDiffIdx=(currentDiffIdx+1)%DIFFICULTIES.length; storage.set('cc.diffIdx', String(currentDiffIdx)); initGame(Date.now()); return; } if(hitBtn(p.x,p.y,B.mode))  { contentMode=!contentMode && Object.keys(PAYLOADS).length>0; draw(); state.layout.buttons.mode.label=`MODE: ${contentMode? 'CONTENT':'RANDOM'}`; return; } }catch(err){ showError(err); } }
+
+    function onKey(e){ try{ if(!state.layout) return; const k=e.key; if(k==='ArrowUp'){moveCursor('up');} else if(k==='ArrowDown'){moveCursor('down');} else if(k==='ArrowLeft'){moveCursor('left');} else if(k==='ArrowRight'){moveCursor('right');} else if(k==='Enter' || k===' ' || k==='s' || k==='S'){ actOnCursor(); } else if(k==='n' || k==='N'){ initGame(Date.now()); } else if(k==='d' || k==='D'){ currentDiffIdx=(currentDiffIdx+1)%DIFFICULTIES.length; storage.set('cc.diffIdx', String(currentDiffIdx)); initGame(Date.now()); } else if(k==='m' || k==='M'){ contentMode=!contentMode && Object.keys(PAYLOADS).length>0; draw(); state.layout.buttons.mode.label=`MODE: ${contentMode? 'CONTENT':'RANDOM'}`; } }catch(err){ showError(err); } }
+
+    function updateFooter(){ const diff=DIFFICULTIES[currentDiffIdx].id; footer.textContent = `Controls on the right · Use D‑pad + S · Grid is D‑pad only\nDifficulty: ${diff}  · Seed: ${seed}  · Mode: ${contentMode? 'CONTENT':'RANDOM'}  · HW: ${BRAND_HW}`; }
+
+    // ===== Boot
+    function boot(){
+      fitCanvas();
+      let urlSeed=null; try{ urlSeed=(new URL(window.location.href)).searchParams.get('seed'); }catch(_){ const m=(window.location.search||'').match(/[?&]seed=([^&]+)/); urlSeed=m?decodeURIComponent(m[1]):null; }
+      try{ const hw=(new URL(window.location.href)).searchParams.get('hw'); if(hw) BRAND_HW = hw; }catch(_){}
+      setSeed(urlSeed!==null?urlSeed:Date.now());
+      initGame();
+      canvas.addEventListener('pointerdown', onPointerDown);
+      window.addEventListener('keydown', onKey);
+      window.addEventListener('resize', ()=>{ if(!state.words.length) return; const L=state.layout; fitCanvas(); state.layout=buildDumpLayout(state.words,{ colsPerBlock:L.colsPerBlock, rows:L.rows, gutterChars:L.gutterChars }); state.wordRects=state.layout.wordRects; state.specials=state.layout.specials; draw(); });
+    }
+    if(document.readyState==='complete' || document.readyState==='interactive'){ boot(); } else { window.addEventListener('DOMContentLoaded', boot); }
+
+    // Dev helper: Ctrl+E to encrypt text with a chosen password word
+    window.addEventListener('keydown', async (e)=>{
+      if(e.key.toLowerCase()==='e' && e.ctrlKey){
+        try{
+          const pass = prompt('Enter PASSWORD WORD (must appear as secret):'); if(!pass) return;
+          const text = prompt('Enter plaintext (or JSON vault):'); if(text===null) return;
+          const b64 = await encryptToB64(text, pass);
+          console.log('Ciphertext base64 for', pass, ':', b64);
+          alert('Ciphertext printed to console. Paste it into PAYLOADS["'+pass+'"].');
+        }catch(err){ showError(err.message||err); }
+      }
+    });
+  })();
+  </script>
+</body>
+</html>
